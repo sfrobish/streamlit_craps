@@ -19,6 +19,22 @@ if length_by == "Rolls":
 else:
     session_length = st.number_input("Number of Shooters", min_value=10, max_value=100, value=10, step=10)
 
+with st.expander("Walk rules"):
+    st.caption("Checked after each seven-out. The session length above is still the cap. Leave blank for off.")
+    with st.container(horizontal=True):
+        walk_up = st.number_input("Walk when up to (% of start)", min_value=101, max_value=1000, value=None,
+                                  step=10, placeholder="Off", help="e.g. 200 = walk once bankroll has doubled.")
+        walk_down = st.number_input("Walk when down to (% of start)", min_value=1, max_value=99, value=None,
+                                    step=10, placeholder="Off", help="e.g. 50 = walk once half the bankroll is gone.")
+    walk_team = st.toggle("Pool bankrolls as a team",
+                          help="On: all seats' bankrolls are added together and the whole table walks. "
+                               "Off: each seat walks on its own limits; the others keep playing.")
+    hot_rolls = st.number_input("Walk after a hot shooter: hand of at least N rolls", min_value=2, max_value=200,
+                                value=None, placeholder="Off",
+                                help="When a shooter's hand reaches N rolls (come-outs included), walk after they seven-out.")
+walk = {"up": walk_up and walk_up / 100, "down": walk_down and walk_down / 100,
+        "team": walk_team, "hot_rolls": hot_rolls}
+
 # Number of simulations
 num_simulations = st.number_input(
     "Number of Simulations",
@@ -63,7 +79,7 @@ if st.button("🎲 Run Simulation", type="primary"):
                   side_bets[i])
                  for i in range(num_players)]
         length = {"num_rolls": session_length} if length_by == "Rolls" else {"num_shooters": session_length}
-        st.session_state.sim_results = reports.run_batch(table, seats, num_simulations, **length)
+        st.session_state.sim_results = reports.run_batch(table, seats, num_simulations, **length, walk=walk)
 
 if "sim_results" not in st.session_state:
     st.stop()
@@ -77,6 +93,8 @@ st.dataframe(
         "pct_ahead": st.column_config.NumberColumn("% sessions ahead", format="%.0f%%"),
         **{c: st.column_config.NumberColumn(c.replace("_", " "), format="accounting")
            for c in ["median_net", "p10_net", "p90_net", "avg_max_drawdown", "worst_low_point", "max_exposure"]},
+        **{c: st.column_config.NumberColumn(c.replace("pct_", "% ").replace("_", " "), format="%.0f%%")
+           for c in ["pct_walk_up", "pct_walk_down", "pct_hot_shooter"]},
     },
 )
 

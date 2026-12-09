@@ -33,6 +33,7 @@ class CrapsPlayer:
         self.pressed_flat = 0.0  # extra come-line flat from come wins (profile flat_press_units), this shooter
         self.starting_bankroll = starting_bankroll
         self.bankroll = starting_bankroll
+        self.walked = False  # set by walk(); sits out the rest of the session
         self.total_bet = 0
         self.prev_board = None
         self.total_wagered = 0.0   # new money put on the table
@@ -117,6 +118,8 @@ class CrapsPlayer:
             Place a bet according to the strategy.
             Decrements the bankroll by the bet amount.
         """
+        if self.walked:
+            return
         before = self.chips_on_table()
         self.update_pressed_odds()
         base = self.profile["base_strategy"] if self.profile else self.strategy
@@ -183,6 +186,17 @@ class CrapsPlayer:
             board["field"] = unit
         if CE_ALWAYS in side_bets or (CE_COMEOUT in side_bets and game.button == 'off'):
             board["ce"] = unit
+
+
+    def walk(self):
+        """Pick up every bet still on the table and sit out the rest of the session."""
+        chips = self.chips_on_table()
+        self.bankroll += chips
+        self.total_returned += chips
+        for k, v in self.player_board.items():
+            self.player_board[k] = dict.fromkeys(v, 0.0) if isinstance(v, dict) else 0.0
+        self.crapgame.take_bets(self.player_board, self.id)
+        self.walked = True
 
 
     def chips_on_table(self):

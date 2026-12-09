@@ -10,26 +10,35 @@ MONEY = "(,.2f"  # d3 format: negatives as (100.00)
 DICE_ODDS = {t: (6 - abs(t - 7)) / 36 for t in range(2, 13)}
 
 
-def run_batch(table, seats, num_sims, num_shooters=None, num_rolls=None):
+def run_batch(table, seats, num_sims, num_shooters=None, num_rolls=None, walk=None):
     """Play num_sims sessions. seats: list of (strategy, bankroll, profile, side_bets).
 
     A session ends after num_shooters seven-outs or, if num_rolls is given, after that many
     rolls (possibly mid-hand; chips still on the table count toward equity).
 
+    walk: optional early exits, checked after each seven-out (see _check_walks):
+      up / down   walk once equity is >= up or <= down times the starting bankroll (e.g. 2.0, 0.5)
+      team        True: all seats pooled, the whole table walks together; else each seat walks alone
+      hot_rolls   walk after the seven-out of a shooter whose hand lasted at least this many rolls
+
     Returns (rolls, sessions):
-      rolls    one row per toss per player: sim, roll, shooter, roll_in_shooter, total, player, equity, exposure
-      sessions one row per sim per player: net, max_drawdown, peak_exposure, low_point
+      rolls    one row per toss per player: sim, roll, shooter, roll_in_shooter, total, player, equity,
+               exposure, walked (None, "up", "down" or "hot shooter" once that seat has walked)
+      sessions one row per sim per player: net, max_drawdown, peak_exposure, low_point, ended
     """
+    walk = walk or {}
     rows = []
     for sim in range(num_sims):
         game = CrapGame(**table)
         players = [CrapsPlayer(id=i + 1, crapgame=game, strategy=s, starting_bankroll=b, profile=p, side_bets=x)
                    for i, (s, b, p, x) in enumerate(seats)]
+        walked = {}  # player id -> reason
         roll = shooter = k = 0
         while (roll < num_rolls) if num_rolls else (shooter < num_shooters):
             r = game.play_toss()
             roll += 1
             k += 1
+            done = r["sevenout"] and _check_walks(players, walked, walk, k)
             for pl_ in players:
                 rows.append({
                     "sim": sim, "roll": roll, "shooter": shooter, "roll_in_shooter": k,
@@ -37,12 +46,40 @@ def run_batch(table, seats, num_sims, num_shooters=None, num_rolls=None):
                     "start": float(pl_.starting_bankroll),
                     "equity": pl_.bankroll + pl_.chips_on_table(),
                     "exposure": pl_.chips_on_table(),
+                    "walked": walked.get(pl_.id),
                 })
             if r["sevenout"]:
                 shooter += 1
                 k = 0
-    rolls = pl.DataFrame(rows)
+            if done:
+                break
+    rolls = pl.DataFrame(rows, schema_overrides={"walked": pl.String})
     return rolls, session_stats(rolls)
+
+
+def _walk_reason(equity, start, walk):
+    if walk.get("up") and equity >= start * walk["up"]:
+        return "up"
+    if walk.get("down") and equity <= start * walk["down"]:
+        return "down"
+
+
+def _check_walks(players, walked, walk, hand_rolls):
+    """After a seven-out: walk every seat that hit a limit, recording why in walked. True once all have walked."""
+    active = [p for p in players if not p.walked]
+    equity = lambda p: p.bankroll + p.chips_on_table()
+    if walk.get("team"):
+        reason = _walk_reason(sum(map(equity, players)), sum(p.starting_bankroll for p in players), walk)
+        hit = dict.fromkeys((p.id for p in active), reason) if reason else {}
+    else:
+        hit = {p.id: r for p in active if (r := _walk_reason(equity(p), p.starting_bankroll, walk))}
+    if walk.get("hot_rolls") and hand_rolls >= walk["hot_rolls"]:
+        hit = dict.fromkeys((p.id for p in active), "hot shooter") | hit
+    for p in active:
+        if p.id in hit:
+            p.walk()
+            walked[p.id] = hit[p.id]
+    return all(p.walked for p in players)
 
 
 def session_stats(rolls):
@@ -56,6 +93,7 @@ def session_stats(rolls):
             max_drawdown=(pl.col("peak") - pl.col("equity")).max(),
             peak_exposure=pl.col("exposure").max(),
             low_point=pl.col("equity").min() - pl.col("start").first(),
+            ended=pl.col("walked").last().fill_null("length"),
         )
         .sort("sim", "player")
     )
@@ -106,7 +144,9 @@ def equity_by_shooter(rolls):
 def all_seats(rolls):
     """Collapse every seat into one 'All seats' player (equity, start, exposure summed)."""
     return (rolls.group_by("sim", "roll", "shooter", "roll_in_shooter", "total")
-            .agg(pl.col("start", "equity", "exposure").sum())
+            .agg(pl.col("start", "equity", "exposure").sum(),
+                 # the team walked only if every seat walked for the same reason
+                 walked=pl.when(pl.col("walked").n_unique() == 1).then(pl.col("walked").first()))
             .with_columns(player=pl.lit("All seats")))
 
 
@@ -199,6 +239,9 @@ def summary(rolls):
         avg_max_drawdown=pl.col("max_drawdown").mean(),
         worst_low_point=pl.col("low_point").min(),
         max_exposure=pl.col("peak_exposure").max(),
+        pct_walk_up=(pl.col("ended") == "up").mean() * 100,
+        pct_walk_down=(pl.col("ended") == "down").mean() * 100,
+        pct_hot_shooter=(pl.col("ended") == "hot shooter").mean() * 100,
     )
 
 
@@ -227,6 +270,25 @@ if __name__ == "__main__":
     assert ((pooled["net"] - s3.group_by("sim").agg(pl.col("net").sum()).sort("sim")["net"]).abs() < 1e-6).all()
     seat_dd = s3.group_by("sim").agg(pl.col("max_drawdown").sum()).sort("sim")["max_drawdown"]
     assert (pooled["max_drawdown"] <= seat_dd + 1e-6).all()
+
+    # walk rules: team walks end the session for everyone; individual walks freeze that seat
+    def ended(s):
+        return dict(zip(s["sim"].to_list(), s["ended"].to_list()))
+    r4, s4 = run_batch(table, seats, 30, 200, walk={"up": 1.1, "down": 0.9, "team": True})
+    team_end = session_stats(all_seats(r4))
+    assert set(team_end["ended"]) <= {"up", "down"}, team_end["ended"].to_list()
+    for sim, why in ended(team_end).items():
+        last = r4.filter(pl.col("sim") == sim).group_by("roll").agg(pl.col("start", "equity").sum()).sort("roll")[-1]
+        assert (last["equity"] >= 1.1 * last["start"]).item() if why == "up" else (last["equity"] <= 0.9 * last["start"]).item()
+    r5, s5 = run_batch(table, seats, 30, 200, walk={"up": 1.1, "down": 0.9})
+    frozen = r5.filter(pl.col("walked").is_not_null())
+    assert len(frozen) and (frozen["exposure"] == 0).all()
+    assert (frozen.group_by("sim", "player").agg(pl.col("equity").n_unique())["equity"] == 1).all()
+    r6, s6 = run_batch(table, seats, 30, 200, walk={"hot_rolls": 8})
+    for sim, why in ended(session_stats(all_seats(r6))).items():
+        last = r6.filter(pl.col("sim") == sim)[-1]
+        assert why == "hot shooter" and last["roll_in_shooter"].item() >= 8
+    summary(r5)
 
     for f in (equity_paths, equity_by_shooter, exposure_by_roll, dice_frequency):
         f(rolls).to_dict()

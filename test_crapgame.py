@@ -666,3 +666,19 @@ class TestSideBets(CrapsTest):
         p = CrapsPlayer(1, g, "mine", 1000, profile={"base_strategy": "Pass + 2 Come, Flat", "side_bets": [FIELD]})
         g.play_toss(5, 6)
         self.assertEqual(p.player_board["field"], 5.0)
+
+
+class TestWalk(unittest.TestCase):
+
+    def test_walk_picks_up_bets_and_sits_out(self):
+        g = CrapGame()
+        p = CrapsPlayer(1, g, "Pass + 2 Come, Flat", 1000)
+        g.play_toss(3, 3)  # point 6; pass line + come bet up
+        self.assertGreater(p.chips_on_table(), 0)
+        equity = p.bankroll + p.chips_on_table()
+        p.walk()
+        self.assertEqual((p.chips_on_table(), p.bankroll), (0, equity))
+        self.assertEqual(g.board["passline"][0], 0.0)
+        g.play_toss(1, 1)
+        self.assertEqual((p.chips_on_table(), p.bankroll), (0, equity))  # no new bets
+        self.assertAlmostEqual(p.bankroll, 1000 - p.total_wagered + p.total_returned)
